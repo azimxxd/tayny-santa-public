@@ -16,6 +16,166 @@ import {
   summarizeWishlistAccess
 } from './wishlist-access-sheet.js';
 
+// A freshly issued access code survives the panel re-render that follows adding someone.
+let pendingCodeBanner = null;
+
+function buildCodeBanner({ name, accessCode, lead = 'Код входа для ' }) {
+  const loginUrl = `${window.location.origin}/`;
+  const shareText = `Тайный Санта: ${loginUrl}\nИмя: ${name}\nКод: ${accessCode}`;
+  return el(
+    'div',
+    { className: 'notice notice-pine temp-code-banner' },
+    el(
+      'div',
+      {},
+      lead,
+      el('strong', {}, name),
+      ': ',
+      el('span', { className: 'mono temp-code-value' }, accessCode)
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-secondary btn-sm',
+        onClick: async () => {
+          await copyText(shareText);
+          showToast('Ссылка, имя и код скопированы');
+        }
+      },
+      svgIcon('copy', 14),
+      'Скопировать для отправки'
+    )
+  );
+}
+
+function buildPairsPanel({ cur, participants, adminApiBase, onReload }) {
+  const byId = new Map(participants.map((p) => [p.id, p]));
+  const holderOf = new Map();
+  for (const p of participants) {
+    if (p.recipientId) holderOf.set(p.recipientId, p.id);
+  }
+  const assigned = participants.filter((p) => p.recipientId && byId.has(p.recipientId)).length;
+
+  const nameInput = el('input', {
+    className: 'input',
+    type: 'text',
+    required: true,
+    maxLength: 60,
+    placeholder: 'Имя и фамилия участника'
+  });
+  const addBtn = el('button', { type: 'submit', className: 'btn btn-primary btn-sm' }, 'Добавить');
+  const addForm = el(
+    'form',
+    {
+      className: 'pairs-add-form',
+      onSubmit: async (e) => {
+        e.preventDefault();
+        const name = nameInput.value.trim();
+        if (!name) return;
+        addBtn.disabled = true;
+        try {
+          const res = await api.post(`${adminApiBase}/participants`, { name });
+          pendingCodeBanner = { name: res.name, accessCode: res.accessCode };
+          showToast(`«${res.name}» добавлен`);
+          await onReload({});
+        } catch (err) {
+          showToast(err.message, true);
+          addBtn.disabled = false;
+        }
+      }
+    },
+    nameInput,
+    addBtn
+  );
+
+  const rows = participants.map((p) => {
+    const select = el(
+      'select',
+      {
+        className: 'select',
+        ariaLabel: `Кому дарит ${p.name}`,
+        onChange: async (e) => {
+          select.disabled = true;
+          try {
+            await api.put(`${adminApiBase}/participants/${p.id}/recipient`, {
+              recipientId: e.target.value || null
+            });
+            showToast(e.target.value ? 'Пара сохранена' : 'Пара снята');
+            await onReload({});
+          } catch (err) {
+            showToast(err.message, true);
+            select.value = p.recipientId || '';
+            select.disabled = false;
+          }
+        }
+      },
+      el('option', { value: '', selected: !p.recipientId }, '— не назначено —'),
+      participants
+        .filter((r) => r.id !== p.id)
+        .map((r) => {
+          const takenBy = holderOf.get(r.id);
+          const takenByOther = takenBy && takenBy !== p.id;
+          return el(
+            'option',
+            {
+              value: r.id,
+              selected: p.recipientId === r.id,
+              disabled: Boolean(takenByOther)
+            },
+            takenByOther ? `${r.name} (уже от ${byId.get(takenBy)?.name || '…'})` : r.name
+          );
+        })
+    );
+    return el(
+      'div',
+      { className: 'pairs-row' },
+      el('strong', { className: 'pairs-giver' }, p.name),
+      el('span', { className: 'pairs-arrow', ariaHidden: 'true' }, '→'),
+      select
+    );
+  });
+
+  const unassignedReceivers = participants.filter((p) => !holderOf.has(p.id)).map((p) => p.name);
+
+  return el(
+    'div',
+    { className: 'panel' },
+    el(
+      'details',
+      { open: true },
+      el(
+        'summary',
+        { className: 'details-summary' },
+        `Ручные пары: кто кому дарит (${assigned}/${participants.length})`
+      ),
+      el(
+        'div',
+        { className: 'form-stack mt-3' },
+        el(
+          'p',
+          { className: 'section-sub' },
+          'Добавьте участников по имени и выберите, кому каждый дарит. Код входа появится сверху — отправьте его человеку. ' +
+            (cur.drawnAt
+              ? 'Пары уже открыты участникам: изменения видны им сразу.'
+              : 'Когда всё готово, нажмите «Открыть пары участникам» в блоке выше.')
+        ),
+        addForm,
+        participants.length > 0
+          ? el('div', { className: 'pairs-list' }, rows)
+          : el('div', { className: 'empty-state' }, 'Добавьте первого участника.'),
+        participants.length > 0 && unassignedReceivers.length > 0
+          ? el(
+              'div',
+              { className: 'notice notice-amber' },
+              `Пока никто не дарит: ${unassignedReceivers.join(', ')}`
+            )
+          : null
+      )
+    )
+  );
+}
+
 function buildAvatarRoster(cur, participants) {
   const claimedKeys = new Set(participants.map((p) => normalizeNameKey(p.name)));
   const seen = new Set();
@@ -395,6 +555,23 @@ function renderAdminLogin(container, { adminApiBase, onBack, onReload }) {
   });
   const btn = el('button', { type: 'submit', className: 'btn btn-primary' }, 'Войти в управление');
 
+  // One-click link: https://site/<ADMIN_PATH>#key=<ADMIN_PASSCODE>. The fragment never reaches the server logs.
+  const hashKey = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('key');
+  if (hashKey) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    queueMicrotask(async () => {
+      btn.disabled = true;
+      try {
+        await api.post(`${adminApiBase}/login`, { passcode: hashKey });
+        showToast('Вход выполнен');
+        await onReload({});
+      } catch (err) {
+        showToast(err.message, true);
+        btn.disabled = false;
+      }
+    });
+  }
+
   container.appendChild(
     el(
       'div',
@@ -476,6 +653,10 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
   if (backNode) root.appendChild(backNode);
   const tempCodeSlot = el('div');
   root.appendChild(tempCodeSlot);
+  if (pendingCodeBanner) {
+    tempCodeSlot.appendChild(buildCodeBanner({ ...pendingCodeBanner, lead: 'Добавлен. Код входа для ' }));
+    pendingCodeBanner = null;
+  }
 
   // 1. Draw control
   const drawControls = [];
@@ -509,7 +690,35 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
       },
       'Провести жеребьёвку'
     );
-    drawControls.push(el('div', {}, drawBtn));
+    const assignedCount = participants.filter((p) => p.recipientId).length;
+    const publishBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-secondary mt-3',
+        disabled: assignedCount === 0,
+        title: assignedCount === 0 ? 'Сначала назначьте пары в блоке «Ручные пары»' : '',
+        onClick: async () => {
+          const ok = await confirmDialog({
+            title: 'Открыть пары участникам?',
+            body: `Назначено пар: ${assignedCount} из ${total}. Участники увидят, кому дарят. Пары можно менять и после этого.`,
+            confirmLabel: 'Открыть пары'
+          });
+          if (!ok) return;
+          publishBtn.disabled = true;
+          try {
+            await api.post(`${adminApiBase}/draw/publish`, {});
+            showToast('Пары открыты участникам');
+            await onReload({});
+          } catch (err) {
+            showToast(err.message, true);
+            publishBtn.disabled = false;
+          }
+        }
+      },
+      `Открыть пары участникам (${assignedCount}/${total})`
+    );
+    drawControls.push(el('div', { className: 'admin-draw-actions' }, drawBtn, publishBtn));
   } else {
     drawControls.push(
       el('div', { className: 'notice notice-pine' }, `Жеребьёвка проведена. Открыли результат: ${revealedCount} из ${total} чел.`)
@@ -525,7 +734,7 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
             body:
               revealedCount > 0
                 ? `Внимание: ${revealedCount} человек уже открыли своих получателей. После сброса старые пары сотрутся.`
-                : 'Текущие пары будут удалены, и можно будет провести жеребьёвку заново.',
+                : 'Все текущие пары (включая назначенные вручную) будут удалены.',
             confirmLabel: 'Сбросить',
             danger: true
           });
@@ -680,6 +889,9 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
     })
   );
 
+  // 1c. Manual pairs
+  root.appendChild(buildPairsPanel({ cur, participants, adminApiBase, onReload }));
+
   // 2. Participants management
   let query = '';
   const listEl = el('div', { className: 'admin-list' });
@@ -710,33 +922,8 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
             try {
               const res = await api.post(`${adminApiBase}/participants/${p.id}/reset-code`, {});
               clear(tempCodeSlot);
-              tempCodeSlot.appendChild(
-                el(
-                  'div',
-                  { className: 'notice notice-pine temp-code-banner' },
-                  el(
-                    'div',
-                    {},
-                    'Новый код для ',
-                    el('strong', {}, res.name),
-                    ': ',
-                    el('span', { className: 'mono temp-code-value' }, res.accessCode)
-                  ),
-                  el(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'btn btn-secondary btn-sm',
-                      onClick: async () => {
-                        await copyText(res.accessCode);
-                        showToast('Код скопирован');
-                      }
-                    },
-                    svgIcon('copy', 14),
-                    'Скопировать'
-                  )
-                )
-              );
+              tempCodeSlot.appendChild(buildCodeBanner({ name: res.name, accessCode: res.accessCode, lead: 'Новый код для ' }));
+              tempCodeSlot.scrollIntoView({ behavior: 'smooth', block: 'center' });
             } catch (err) {
               showToast(err.message, true);
             }
@@ -745,8 +932,7 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
         'Код входа'
       );
 
-      const delBtn = !cur.drawnAt
-        ? el(
+      const delBtn = el(
             'button',
             {
               type: 'button',
@@ -754,7 +940,7 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
               onClick: async () => {
                 const ok = await confirmDialog({
                   title: `Удалить «${p.name}»?`,
-                  body: 'Профиль и все товары в вишлисте будут удалены.',
+                  body: 'Профиль, вишлист и пары с этим человеком будут удалены.',
                   confirmLabel: 'Удалить',
                   danger: true
                 });
@@ -769,8 +955,7 @@ export async function renderAdminView(container, { settings, isAdmin, adminApiBa
               }
             },
             'Удалить'
-          )
-        : null;
+          );
 
       const avatarUrl = p.avatarUrl || avatars[normalizeNameKey(p.name)]?.url || '';
       listEl.appendChild(

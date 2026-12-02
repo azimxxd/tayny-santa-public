@@ -341,7 +341,7 @@ class PgStore {
 
   async listParticipantsAdmin() {
     const { rows } = await this.pool.query(
-      `SELECT p.id, p.name, p.revealed_at, p.created_at,
+      `SELECT p.id, p.name, p.recipient_id, p.revealed_at, p.created_at,
               COUNT(w.id) AS wish_count
        FROM participants p
        LEFT JOIN wishlist_items w ON w.participant_id = p.id
@@ -352,6 +352,7 @@ class PgStore {
       id: row.id,
       name: row.name,
       wishCount: Number(row.wish_count || 0),
+      recipientId: row.recipient_id || null,
       revealedAt: row.revealed_at || null,
       createdAt: row.created_at
     }));
@@ -600,6 +601,14 @@ class PgStore {
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`
       );
     });
+  }
+
+  async setRecipient(giverId, recipientId) {
+    const res = await this.pool.query(
+      'UPDATE participants SET recipient_id = $1, revealed_at = NULL WHERE id = $2',
+      [recipientId || null, giverId]
+    );
+    return res.rowCount > 0;
   }
 
   async markRevealed(participantId, revealedAt) {

@@ -324,7 +324,7 @@ class SqliteStore {
   async listParticipantsAdmin() {
     const rows = this.db
       .prepare(
-        `SELECT p.id, p.name, p.revealed_at, p.created_at,
+        `SELECT p.id, p.name, p.recipient_id, p.revealed_at, p.created_at,
                 COUNT(w.id) AS wish_count
          FROM participants p
          LEFT JOIN wishlist_items w ON w.participant_id = p.id
@@ -336,6 +336,7 @@ class SqliteStore {
       id: row.id,
       name: row.name,
       wishCount: Number(row.wish_count || 0),
+      recipientId: row.recipient_id || null,
       revealedAt: row.revealed_at || null,
       createdAt: row.created_at
     }));
@@ -583,6 +584,13 @@ class SqliteStore {
         )
         .run();
     });
+  }
+
+  async setRecipient(giverId, recipientId) {
+    const res = this.db
+      .prepare('UPDATE participants SET recipient_id = ?, revealed_at = NULL WHERE id = ?')
+      .run(recipientId || null, giverId);
+    return res.changes > 0;
   }
 
   async markRevealed(participantId, revealedAt) {

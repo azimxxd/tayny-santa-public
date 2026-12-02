@@ -400,7 +400,8 @@ test('CSRF Origin/Sec-Fetch-Site guards and strict pairing isolation prevent cro
     const adminState = await alexey.request('GET', `/api/${adminSlug}/state`);
     assert.equal(adminState.status, 200);
     for (const p of adminState.data.participants) {
-      assert.equal('recipientId' in p, false);
+      // Organizer manages pairs manually, so the admin-only state exposes recipientId.
+      assert.equal('recipientId' in p, true);
       assert.equal('accessCodeHash' in p, false);
       assert.equal('telegramChatId' in p, false);
     }
@@ -631,4 +632,77 @@ test('per-student wishlist-access controls individual editing independently and 
     assert.equal(sOneOn.enabledCount, 1);
     assert.equal(sOneOn.disabledCount, 2);
   });
+});
+
+test('organizer manually adds participants, assigns pairs, opens them, and keeps editing afterwards', async () => {
+  await withServer(
+    async (baseUrl, { adminSlug }) => {
+      const admin = new TestClient(baseUrl);
+      const base = `/api/${adminSlug}`;
+      assert.equal(
+        (await admin.request('POST', `${base}/setup`, { title: 'Санта', passcode: 'Santa#Group2026!' })).status,
+        201
+      );
+
+      const added = {};
+      for (const name of ['Аня', 'Боря', 'Вика']) {
+        const res = await admin.request('POST', `${base}/participants`, { name });
+        assert.equal(res.status, 201);
+        assert.match(res.data.accessCode, /^\S{6,}$/);
+        added[name] = res.data;
+      }
+      assert.equal((await admin.request('POST', `${base}/participants`, { name: 'аня' })).status, 409);
+
+      const setPair = (giver, receiver) =>
+        admin.request('PUT', `${base}/participants/${added[giver].participantId}/recipient`, {
+          recipientId: receiver ? added[receiver].participantId : null
+        });
+
+      assert.equal((await admin.request('POST', `${base}/draw/publish`, {})).status, 400);
+      assert.equal((await setPair('Аня', 'Аня')).status, 400);
+      assert.equal((await setPair('Аня', 'Боря')).status, 200);
+      const taken = await setPair('Вика', 'Боря');
+      assert.equal(taken.status, 409);
+      assert.match(taken.data.error, /Аня/);
+      assert.equal((await setPair('Боря', 'Вика')).status, 200);
+
+      const state = await admin.request('GET', `${base}/state`);
+      const anyaRow = state.data.participants.find((p) => p.name === 'Аня');
+      assert.equal(anyaRow.recipientId, added['Боря'].participantId);
+
+      assert.equal((await admin.request('POST', `${base}/draw/publish`, {})).status, 200);
+      assert.equal((await admin.request('POST', `${base}/draw/publish`, {})).status, 409);
+
+      const anya = new TestClient(baseUrl);
+      assert.equal(
+        (await anya.request('POST', '/api/auth/login', { name: 'Аня', accessCode: added['Аня'].accessCode })).status,
+        200
+      );
+      const me = await anya.request('GET', '/api/me');
+      assert.equal(me.status, 200);
+      assert.equal(me.data.target.name, 'Боря');
+
+      // Public self-registration stays closed, but the organizer can still add and pair people.
+      assert.equal((await new TestClient(baseUrl).request('POST', '/api/auth/register', { name: 'Чужой' })).status, 403);
+      const gosha = await admin.request('POST', `${base}/participants`, { name: 'Гоша' });
+      assert.equal(gosha.status, 201);
+      added['Гоша'] = gosha.data;
+      assert.equal((await setPair('Вика', 'Гоша')).status, 200);
+      assert.equal((await setPair('Гоша', 'Аня')).status, 200);
+
+      // Re-pointing Anya resets her reveal so she sees the new card.
+      assert.equal((await anya.request('POST', '/api/reveal', {})).status, 200);
+      assert.equal((await setPair('Аня', null)).status, 200);
+      const meAfter = await anya.request('GET', '/api/me');
+      assert.equal(meAfter.data.target, null);
+
+      assert.equal(
+        (await admin.request('DELETE', `${base}/participants/${added['Гоша'].participantId}`)).status,
+        200
+      );
+      const finalState = await admin.request('GET', `${base}/state`);
+      assert.equal(finalState.data.participants.find((p) => p.name === 'Вика').recipientId, null);
+    },
+    { organizerName: '', defaultRoster: [] }
+  );
 });

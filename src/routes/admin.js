@@ -15,7 +15,7 @@ const {
 const { normalizeRosterList, resolveRoster } = require('../roster');
 const { hasConfiguredOrganizer, isOrganizerParticipant } = require('../organizer');
 const { saveAvatarEntry, removeAvatarEntry } = require('../avatars-service');
-const { resolveParticipantWishlistEditAccess } = require('../db/helpers');
+const { ConflictError, resolveParticipantWishlistEditAccess } = require('../db/helpers');
 const { ADMIN_COOKIE } = require('../middleware/cookies');
 const { toPublicSettings, getAvatarUrlForName } = require('./auth');
 const { createImageUploadHandlers } = require('./media-upload');
@@ -393,13 +393,74 @@ function createAdminRouter({
     });
   });
 
-  router.delete('/participants/:id', auth.requireAdmin, async (req, res) => {
-    const settings = await store.getSettings();
-    if (settings.drawnAt) {
-      return res.status(409).json({
-        error: 'Нельзя удалить ученика после жеребьёвки — сначала сбросьте её.'
-      });
+  // Manual mode: the organizer adds people by name and hands them their access code.
+  // Works before and after the draw and ignores the roster / registration switch.
+  router.post('/participants', auth.requireAdmin, async (req, res) => {
+    const nameRes = validateParticipantName(req.body?.name);
+    if (!nameRes.ok) {
+      return res.status(400).json({ error: nameRes.error });
     }
+    const name = nameRes.value;
+    const nameNorm = normalizeNameKey(name);
+    if (await store.getParticipantByName(nameNorm)) {
+      return res.status(409).json({ error: `Участник «${name}» уже есть в списке.` });
+    }
+
+    const accessCode = generateAccessCode(6);
+    let participant;
+    try {
+      participant = await store.createParticipant({
+        name,
+        nameNorm,
+        accessCodeHash: await hashSecretAsync(accessCode)
+      });
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        return res.status(409).json({ error: `Участник «${name}» уже есть в списке.` });
+      }
+      throw err;
+    }
+    res.status(201).json({
+      participantId: participant.id,
+      name: participant.name,
+      accessCode
+    });
+  });
+
+  // Manual mode: set (or clear with null) whom a participant gives a gift to.
+  router.put('/participants/:id/recipient', auth.requireAdmin, async (req, res) => {
+    const giver = await store.getParticipantById(req.params.id);
+    if (!giver) {
+      return res.status(404).json({ error: 'Участник не найден.' });
+    }
+
+    const rawRecipient = req.body?.recipientId;
+    const recipientId =
+      rawRecipient === null || rawRecipient === undefined || String(rawRecipient).trim() === ''
+        ? null
+        : String(rawRecipient).trim();
+
+    if (recipientId) {
+      if (recipientId === giver.id) {
+        return res.status(400).json({ error: 'Нельзя дарить подарок самому себе.' });
+      }
+      const recipient = await store.getParticipantById(recipientId);
+      if (!recipient) {
+        return res.status(404).json({ error: 'Получатель не найден.' });
+      }
+      const holder = await store.findSantaForRecipient(recipientId);
+      if (holder && holder.id !== giver.id) {
+        return res.status(409).json({
+          error: `«${recipient.name}» уже получает подарок от «${holder.name}». Сначала снимите ту пару.`
+        });
+      }
+    }
+
+    await store.setRecipient(giver.id, recipientId);
+    res.json({ participantId: giver.id, recipientId });
+  });
+
+  router.delete('/participants/:id', auth.requireAdmin, async (req, res) => {
     const deleted = await store.removeParticipant(req.params.id);
     if (!deleted) {
       return res.status(404).json({ error: 'Ученик не найден.' });
@@ -476,6 +537,21 @@ function createAdminRouter({
       drawnAt,
       participantCount: participants.length
     });
+  });
+
+  // Manual mode: open the assigned pairs to participants without running the random draw.
+  router.post('/draw/publish', auth.requireAdmin, async (_req, res) => {
+    const settings = await store.getSettings();
+    if (settings.drawnAt) {
+      return res.status(409).json({ error: 'Пары уже открыты участникам.' });
+    }
+    const participants = await store.listParticipantsAdmin();
+    if (!participants.some((p) => p.recipientId)) {
+      return res.status(400).json({ error: 'Сначала назначьте хотя бы одну пару.' });
+    }
+    const drawnAt = new Date().toISOString();
+    await store.updateSettings({ drawnAt, allowRegistration: false });
+    res.json({ drawnAt });
   });
 
   router.post('/draw/reset', auth.requireAdmin, async (_req, res) => {

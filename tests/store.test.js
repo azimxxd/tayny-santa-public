@@ -71,7 +71,10 @@ test('creates participants, stores wishlist items + media previews, and executes
     assert.equal(anyaFull.recipientId, bob.id);
 
     const adminList = await store.listParticipantsAdmin();
-    assert.equal('recipientId' in adminList[0], false);
+    assert.ok(adminList.every((p) => typeof p.recipientId === 'string'));
+
+    await store.setRecipient(anya.id, null);
+    assert.equal((await store.getParticipantById(anya.id)).recipientId, null);
 
     await store.resetDraw();
     const settings = await store.getSettings();
