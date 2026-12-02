@@ -1,0 +1,19 @@
+{
+  "name": "tayny-santa",
+  "version": "1.0.0",
+  "description": "Secret Santa and wishlists web app for classes and friend groups",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^5.3.0",
+    "pg": "^8.23.1"
+  }
+}

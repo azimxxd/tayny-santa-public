@@ -1,0 +1,11 @@
+.env
+.env.*
+.git
+.claude
+AGENTS.md
+CLAUDE.md
+data
+tests
+*.db
+*.db-shm
+*.db-wal

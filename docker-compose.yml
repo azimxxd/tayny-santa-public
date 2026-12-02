@@ -1,0 +1,12 @@
+services:
+  santa:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: 3000
+      HOST: 0.0.0.0
+      SQLITE_PATH: /app/data/santa.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
